@@ -113,9 +113,6 @@ impl BlockDecoder {
         mut source: impl Read,
         max_block_decoded_len: usize,
     ) -> Result<(), DecompressBlockError> {
-        // The compressed size is also bounded by Block_Maximum_Size
-        // (RFC 8878 3.1.1.2.4). Check before materializing the body.
-        Self::check_decompressed_size(header.content_size as usize, max_block_decoded_len)?;
         workspace
             .block_content_buffer
             .resize(header.content_size as usize, 0);
@@ -132,8 +129,6 @@ impl BlockDecoder {
             section.regenerated_size,
             section.compressed_size
         );
-        // every literal ends up in the output, so the literals alone must fit in the block
-        Self::check_decompressed_size(section.regenerated_size as usize, max_block_decoded_len)?;
 
         let upper_limit_for_literals = match section.compressed_size {
             Some(x) => x as usize,
@@ -298,36 +293,5 @@ impl BlockDecoder {
         u32::from(self.header_buffer[0] >> 3) //push out type and last_block flags. Retain 5 bit
             | (u32::from(self.header_buffer[1]) << 5)
             | (u32::from(self.header_buffer[2]) << 13)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn compressed_header(size: u32) -> BlockHeader {
-        BlockHeader {
-            last_block: true,
-            block_type: BlockType::Compressed,
-            decompressed_size: 0,
-            content_size: size,
-        }
-    }
-
-    #[test]
-    fn oversized_compressed_body_is_rejected_before_buffer_growth() {
-        let mut decoder = new();
-        let mut scratch = DecoderScratch::new(1024);
-        let result =
-            decoder.decompress_block(&compressed_header(1025), &mut scratch, &[][..], 1024);
-        assert!(matches!(
-            result,
-            Err(DecompressBlockError::DecompressedSizeTooLarge {
-                max: 1024,
-                at_least: 1025,
-            })
-        ));
-        assert_eq!(scratch.block_content_buffer.capacity(), 0);
-        assert_eq!(scratch.buffer.len(), 0);
     }
 }

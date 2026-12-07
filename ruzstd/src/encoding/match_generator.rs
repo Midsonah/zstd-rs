@@ -12,7 +12,7 @@ use super::CompressionLevel;
 use super::Matcher;
 use super::Sequence;
 
-const MIN_MATCH_LEN: usize = 5;
+const MIN_MATCH_LEN: usize = 4;
 
 /// This is the default implementation of the `Matcher` trait. It allocates and reuses the buffers when possible.
 pub struct MatchGeneratorDriver {
@@ -45,6 +45,8 @@ impl Matcher for MatchGeneratorDriver {
             vec_pool.push(data);
             suffixes.slots.clear();
             suffixes.slots.resize(suffixes.slots.capacity(), None);
+            suffixes.long_slots.clear();
+            suffixes.long_slots.resize(suffixes.long_slots.capacity(), None);
             suffix_pool.push(suffixes);
         });
     }
@@ -86,6 +88,8 @@ impl Matcher for MatchGeneratorDriver {
                 vec_pool.push(data);
                 suffixes.slots.clear();
                 suffixes.slots.resize(suffixes.slots.capacity(), None);
+                suffixes.long_slots.clear();
+                suffixes.long_slots.resize(suffixes.long_slots.capacity(), None);
                 suffix_pool.push(suffixes);
             });
     }
@@ -101,10 +105,8 @@ impl Matcher for MatchGeneratorDriver {
 /// This stores the index of a suffix of a string by hashing the first few bytes of that suffix
 /// This means that collisions just overwrite and that you need to check validity after a get
 struct SuffixStore {
-    // We use NonZeroUsize to enable niche optimization here.
-    // On store we do +1 and on get -1
-    // This is ok since usize::MAX is never a valid offset
     slots: Vec<Option<NonZeroUsize>>,
+    long_slots: Vec<Option<NonZeroUsize>>,
     len_log: u32,
 }
 
@@ -112,6 +114,7 @@ impl SuffixStore {
     fn with_capacity(capacity: usize) -> Self {
         Self {
             slots: alloc::vec![None; capacity],
+            long_slots: alloc::vec![None; capacity],
             len_log: capacity.ilog2(),
         }
     }
@@ -123,9 +126,9 @@ impl SuffixStore {
     }
 
     #[inline(always)]
-    fn contains_key(&self, suffix: &[u8]) -> bool {
-        let key = self.key(suffix);
-        self.slots[key].is_some()
+    fn insert5(&mut self, suffix: &[u8], idx: usize) {
+        let key = self.key5(suffix);
+        self.long_slots[key] = Some(NonZeroUsize::new(idx + 1).unwrap());
     }
 
     #[inline(always)]
@@ -135,7 +138,32 @@ impl SuffixStore {
     }
 
     #[inline(always)]
+    fn get5(&self, suffix: &[u8]) -> Option<usize> {
+        let key = self.key5(suffix);
+        self.long_slots[key].map(|x| <NonZeroUsize as Into<usize>>::into(x) - 1)
+    }
+
+    #[inline(always)]
     fn key(&self, suffix: &[u8]) -> usize {
+        let s0 = suffix[0] as u64;
+        let s1 = suffix[1] as u64;
+        let s2 = suffix[2] as u64;
+        let s3 = suffix[3] as u64;
+
+        const POLY: u64 = 0xCF3BCCDCABu64;
+
+        let s0 = (s0 << 24).wrapping_mul(POLY);
+        let s1 = (s1 << 32).wrapping_mul(POLY);
+        let s2 = (s2 << 40).wrapping_mul(POLY);
+        let s3 = (s3 << 48).wrapping_mul(POLY);
+
+        let index = s0 ^ s1 ^ s2 ^ s3;
+        let index = index >> (64 - self.len_log);
+        index as usize % self.slots.len()
+    }
+
+    #[inline(always)]
+    fn key5(&self, suffix: &[u8]) -> usize {
         let s0 = suffix[0] as u64;
         let s1 = suffix[1] as u64;
         let s2 = suffix[2] as u64;
@@ -152,7 +180,7 @@ impl SuffixStore {
 
         let index = s0 ^ s1 ^ s2 ^ s3 ^ s4;
         let index = index >> (64 - self.len_log);
-        index as usize % self.slots.len()
+        index as usize % self.long_slots.len()
     }
 }
 
@@ -178,6 +206,7 @@ pub(crate) struct MatchGenerator {
     suffix_idx: usize,
     /// Gets updated when a new sequence is returned to point right behind that sequence
     last_idx_in_sequence: usize,
+    rep: [usize; 3],
 }
 
 impl MatchGenerator {
@@ -191,6 +220,7 @@ impl MatchGenerator {
             concat_window: Vec::new(),
             suffix_idx: 0,
             last_idx_in_sequence: 0,
+            rep: [1, 4, 8],
         }
     }
 
@@ -200,6 +230,7 @@ impl MatchGenerator {
         self.concat_window.clear();
         self.suffix_idx = 0;
         self.last_idx_in_sequence = 0;
+        self.rep = [1, 4, 8];
         self.window.drain(..).for_each(|entry| {
             reuse_space(entry.data, entry.suffixes);
         });
@@ -238,62 +269,49 @@ impl MatchGenerator {
                 return true;
             }
 
-            // This is the key we are looking to find a match for
-            let key = &data_slice[..MIN_MATCH_LEN];
-
-            // Look in each window entry
-            let mut candidate = None;
-            for (match_entry_idx, match_entry) in self.window.iter().enumerate() {
-                let is_last = match_entry_idx == self.window.len() - 1;
-                if let Some(match_index) = match_entry.suffixes.get(key) {
-                    let match_slice = if is_last {
-                        &match_entry.data[match_index..self.suffix_idx]
-                    } else {
-                        &match_entry.data[match_index..]
-                    };
-
-                    // Check how long the common prefix actually is
-                    let match_len = Self::common_prefix_len(match_slice, data_slice);
-
-                    // Collisions in the suffix store might make this check fail
-                    if match_len >= MIN_MATCH_LEN {
-                        let offset = match_entry.base_offset + self.suffix_idx - match_index;
-
-                        // If we are in debug/tests make sure the match we found is actually at the offset we calculated
-                        #[cfg(debug_assertions)]
+            if let Some((offset, match_len)) = self.find_best_match_at(self.suffix_idx) {
+                let last_len = self.window.last().unwrap().data.len();
+                if self.suffix_idx + 1 + MIN_MATCH_LEN <= last_len {
+                    let last_entry = self.window.last_mut().unwrap();
+                    let k4 = &last_entry.data[self.suffix_idx..self.suffix_idx + MIN_MATCH_LEN];
+                    last_entry.suffixes.insert(k4, self.suffix_idx);
+                    if self.suffix_idx + 5 <= last_len {
+                        let k5 = &last_entry.data[self.suffix_idx..self.suffix_idx + 5];
+                        last_entry.suffixes.insert5(k5, self.suffix_idx);
+                    }
+                    if let Some((next_off, next_len)) = self.find_best_match_at(self.suffix_idx + 1) {
+                        if self.match_score(next_off, next_len)
+                            > self.match_score(offset, match_len) + 8
                         {
-                            let unprocessed = last_entry.data.len() - self.suffix_idx;
-                            let start = self.concat_window.len() - unprocessed - offset;
-                            let end = start + match_len;
-                            let check_slice = &self.concat_window[start..end];
-                            debug_assert_eq!(check_slice, &match_slice[..match_len]);
-                        }
-
-                        if let Some((old_offset, old_match_len)) = candidate {
-                            if match_len > old_match_len
-                                || (match_len == old_match_len && offset < old_offset)
-                            {
-                                candidate = Some((offset, match_len));
-                            }
-                        } else {
-                            candidate = Some((offset, match_len));
+                            self.suffix_idx += 1;
+                            continue;
                         }
                     }
                 }
-            }
 
-            if let Some((offset, match_len)) = candidate {
-                // For each index in the match we found we do not need to look for another match
-                // But we still want them registered in the suffix store
                 self.add_suffixes_till(self.suffix_idx + match_len);
 
-                // All literals that were not included between this match and the last are now included here
                 let last_entry = self.window.last().unwrap();
                 let literals = &last_entry.data[self.last_idx_in_sequence..self.suffix_idx];
 
-                // Update the indexes, all indexes upto and including the current index have been included in a sequence now
                 self.suffix_idx += match_len;
                 self.last_idx_in_sequence = self.suffix_idx;
+                if literals.is_empty() {
+                    if offset == self.rep[1] {
+                        self.rep.swap(0, 1);
+                    } else if offset == self.rep[2] {
+                        self.rep = [self.rep[2], self.rep[0], self.rep[1]];
+                    } else {
+                        self.rep = [offset, self.rep[0], self.rep[1]];
+                    }
+                } else if offset == self.rep[0] {
+                } else if offset == self.rep[1] {
+                    self.rep.swap(0, 1);
+                } else if offset == self.rep[2] {
+                    self.rep = [self.rep[2], self.rep[0], self.rep[1]];
+                } else {
+                    self.rep = [offset, self.rep[0], self.rep[1]];
+                }
                 handle_sequence(Sequence::Triple {
                     literals,
                     offset,
@@ -305,11 +323,109 @@ impl MatchGenerator {
 
             let last_entry = self.window.last_mut().unwrap();
             let key = &last_entry.data[self.suffix_idx..self.suffix_idx + MIN_MATCH_LEN];
-            if !last_entry.suffixes.contains_key(key) {
-                last_entry.suffixes.insert(key, self.suffix_idx);
+            last_entry.suffixes.insert(key, self.suffix_idx);
+            if self.suffix_idx + 5 <= last_entry.data.len() {
+                let key5 = &last_entry.data[self.suffix_idx..self.suffix_idx + 5];
+                last_entry.suffixes.insert5(key5, self.suffix_idx);
             }
             self.suffix_idx += 1;
         }
+    }
+
+    #[inline(always)]
+    fn match_score(&self, off: usize, len: usize) -> usize {
+        let obits = if off == self.rep[0] {
+            0
+        } else if off == self.rep[1] || off == self.rep[2] {
+            1
+        } else {
+            off.ilog2() as usize
+        };
+        (len * 8).saturating_sub(obits)
+    }
+
+    fn find_best_match_at(&self, pos: usize) -> Option<(usize, usize)> {
+        let last_entry = self.window.last()?;
+        let data_slice = &last_entry.data[pos..];
+        if data_slice.len() < MIN_MATCH_LEN {
+            return None;
+        }
+        let key = &data_slice[..MIN_MATCH_LEN];
+        let key5 = (data_slice.len() >= 5).then(|| &data_slice[..5]);
+
+        let mut candidate: Option<(usize, usize)> = None;
+
+        for &r in &self.rep {
+            if r == 0 {
+                continue;
+            }
+            for match_entry in self.window.iter().rev() {
+                let target_end = match_entry.base_offset + pos;
+                if target_end >= r {
+                    let match_index = target_end - r;
+                    if match_index < match_entry.data.len() {
+                        let is_last = match_entry.base_offset == 0;
+                        if !is_last || match_index < pos {
+                            let match_slice = if is_last {
+                                &match_entry.data[match_index..pos]
+                            } else {
+                                &match_entry.data[match_index..]
+                            };
+                            let match_len = Self::common_prefix_len(match_slice, data_slice);
+                            if match_len >= MIN_MATCH_LEN {
+                                let new_s = self.match_score(r, match_len);
+                                let better = match candidate {
+                                    None => true,
+                                    Some((old_off, old_len)) => {
+                                        new_s > self.match_score(old_off, old_len)
+                                    }
+                                };
+                                if better {
+                                    candidate = Some((r, match_len));
+                                }
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
+        for (match_entry_idx, match_entry) in self.window.iter().enumerate().rev() {
+            let is_last = match_entry_idx == self.window.len() - 1;
+            let mut check_match = |match_index: usize| {
+                if is_last && match_index >= pos {
+                    return;
+                }
+                let match_slice = if is_last {
+                    &match_entry.data[match_index..pos]
+                } else {
+                    &match_entry.data[match_index..]
+                };
+                let match_len = Self::common_prefix_len(match_slice, data_slice);
+                if match_len >= MIN_MATCH_LEN {
+                    let offset = match_entry.base_offset + pos - match_index;
+                    if let Some((old_offset, old_match_len)) = candidate {
+                        let new_s = self.match_score(offset, match_len);
+                        let old_s = self.match_score(old_offset, old_match_len);
+                        if new_s > old_s || (new_s == old_s && offset < old_offset) {
+                            candidate = Some((offset, match_len));
+                        }
+                    } else {
+                        candidate = Some((offset, match_len));
+                    }
+                }
+            };
+            if let Some(k5) = key5 {
+                if let Some(match_index) = match_entry.suffixes.get5(k5) {
+                    check_match(match_index);
+                }
+            }
+            if let Some(match_index) = match_entry.suffixes.get(key) {
+                check_match(match_index);
+            }
+        }
+        candidate
     }
 
     /// Find the common prefix length between two byte slices
@@ -339,9 +455,10 @@ impl MatchGenerator {
         }
         let slice = &last_entry.data[self.suffix_idx..idx];
         for (key_index, key) in slice.windows(MIN_MATCH_LEN).enumerate() {
-            if !last_entry.suffixes.contains_key(key) {
-                last_entry.suffixes.insert(key, self.suffix_idx + key_index);
-            }
+            last_entry.suffixes.insert(key, self.suffix_idx + key_index);
+        }
+        for (key_index, key) in slice.windows(5).enumerate() {
+            last_entry.suffixes.insert5(key, self.suffix_idx + key_index);
         }
     }
 

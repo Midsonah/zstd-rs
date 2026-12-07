@@ -153,13 +153,14 @@ impl<V: AsMut<Vec<u8>>> HuffmanEncoder<'_, '_, V> {
     }
 }
 
+#[derive(Clone)]
 pub struct HuffmanTable {
     /// Index is the symbol, values are the bitstring in the lower bits of the u32 and the amount of bits in the u8
     codes: Vec<(u32, u8)>,
 }
 
 impl HuffmanTable {
-    pub fn build_from_data(data: &[u8]) -> Self {
+    pub fn try_build_from_data(data: &[u8]) -> Option<Self> {
         let mut counts = [0; 256];
         let mut max = 0;
         for x in data {
@@ -167,33 +168,28 @@ impl HuffmanTable {
             max = max.max(*x);
         }
 
-        Self::build_from_counts(&counts[..=max as usize])
+        Self::try_build_from_counts(&counts[..=max as usize])
+    }
+
+    pub fn build_from_data(data: &[u8]) -> Self {
+        Self::try_build_from_data(data).expect("HuffmanTable::build_from_data failed")
     }
 
     pub fn build_from_counts(counts: &[usize]) -> Self {
+        Self::try_build_from_counts(counts).expect("HuffmanTable::build_from_counts failed")
+    }
+
+    pub fn try_build_from_counts(counts: &[usize]) -> Option<Self> {
         assert!(counts.len() <= 256);
-        let zeros = counts.iter().filter(|x| **x == 0).count();
-        let mut weights = distribute_weights(counts.len() - zeros);
-        let limit = weights.len().ilog2() as usize + 2;
-        redistribute_weights(&mut weights, limit);
-
-        weights.reverse();
-        let mut counts_sorted = counts.iter().enumerate().collect::<Vec<_>>();
-        counts_sorted.sort_by_key(|(_, c1)| *c1);
-
-        let mut weights_distributed = alloc::vec![0; counts.len()];
-        for (idx, count) in counts_sorted {
-            if *count == 0 {
-                weights_distributed[idx] = 0;
-            } else {
-                weights_distributed[idx] = weights.pop().unwrap();
-            }
-        }
-
-        Self::build_from_weights(&weights_distributed)
+        let weights_distributed = build_huffman_weights(counts)?;
+        Self::try_build_from_weights(&weights_distributed)
     }
 
     pub fn build_from_weights(weights: &[usize]) -> Self {
+        Self::try_build_from_weights(weights).expect("HuffmanTable::build_from_weights failed")
+    }
+
+    pub fn try_build_from_weights(weights: &[usize]) -> Option<Self> {
         let mut sorted = Vec::with_capacity(weights.len());
         struct SortEntry {
             symbol: u8,
@@ -227,7 +223,7 @@ impl HuffmanTable {
         // Determine the number of bits needed for codes with the lowest weight
         let weight_sum = sorted.iter().map(|e| 1 << (e.weight - 1)).sum::<usize>();
         if !weight_sum.is_power_of_two() {
-            panic!("This is an internal error");
+            return None;
         }
         let max_num_bits = highest_bit_set(weight_sum) - 1; // this is a log_2 of a clean power of two
 
@@ -245,11 +241,11 @@ impl HuffmanTable {
                 // Run the next update when the weight changes again
                 current_weight = entry.weight;
             }
-            table.codes[entry.symbol as usize] = (current_code as u32, current_num_bits as u8);
+            table.codes[entry.symbol as usize] = (current_code, current_num_bits as u8);
             current_code += 1;
         }
 
-        table
+        Some(table)
     }
 
     pub fn can_encode(&self, other: &Self) -> Option<usize> {
@@ -264,6 +260,21 @@ impl HuffmanTable {
             sum += other_num_bits.abs_diff(*self_num_bits) as usize;
         }
         Some(sum)
+    }
+
+    pub fn estimate_bits(&self, counts: &[usize; 256]) -> Option<usize> {
+        let mut total = 0usize;
+        for (sym, &c) in counts.iter().enumerate() {
+            if c == 0 {
+                continue;
+            }
+            let num_bits = self.codes.get(sym).map_or(0, |&(_, b)| b);
+            if num_bits == 0 {
+                return None;
+            }
+            total += c * (num_bits as usize);
+        }
+        Some(total)
     }
 }
 
@@ -292,6 +303,130 @@ fn huffman() {
 }
 
 /// Distributes weights that add up to a clean power of two
+fn build_huffman_weights(counts: &[usize]) -> Option<Vec<usize>> {
+    struct Node {
+        freq: usize,
+        left: usize,
+        right: usize,
+        sym: usize,
+    }
+
+    let mut nodes: Vec<Node> = Vec::with_capacity(counts.len() * 2);
+    let mut active: Vec<usize> = Vec::with_capacity(counts.len());
+    for (sym, &freq) in counts.iter().enumerate() {
+        if freq > 0 {
+            let idx = nodes.len();
+            nodes.push(Node {
+                freq,
+                left: usize::MAX,
+                right: usize::MAX,
+                sym,
+            });
+            active.push(idx);
+        }
+    }
+
+    if active.len() < 2 {
+        return None;
+    }
+
+    while active.len() > 1 {
+        active.sort_by(|&a, &b| nodes[b].freq.cmp(&nodes[a].freq));
+        let n1 = active.pop()?;
+        let n2 = active.pop()?;
+        let parent = nodes.len();
+        nodes.push(Node {
+            freq: nodes[n1].freq.saturating_add(nodes[n2].freq),
+            left: n1,
+            right: n2,
+            sym: usize::MAX,
+        });
+        active.push(parent);
+    }
+
+    let root = active[0];
+    let mut depths = alloc::vec![0usize; counts.len()];
+    let mut stack = alloc::vec![(root, 0usize)];
+    while let Some((idx, depth)) = stack.pop() {
+        let node = &nodes[idx];
+        if node.left == usize::MAX {
+            depths[node.sym] = depth;
+        } else {
+            stack.push((node.left, depth + 1));
+            stack.push((node.right, depth + 1));
+        }
+    }
+
+    const MAX_BITS: usize = 11;
+    let mut max_d = *depths.iter().max().unwrap_or(&0);
+    if max_d > MAX_BITS {
+        for d in depths.iter_mut() {
+            if *d > MAX_BITS {
+                *d = MAX_BITS;
+            }
+        }
+        max_d = MAX_BITS;
+
+        let target = 1usize << max_d;
+        let mut sum: usize = depths
+            .iter()
+            .filter(|&&d| d > 0)
+            .map(|&d| 1usize << (max_d - d))
+            .sum();
+
+        while sum > target {
+            let mut best_sym = None;
+            for (sym, &d) in depths.iter().enumerate() {
+                if d > 0 && d < max_d {
+                    let better = match best_sym {
+                        None => true,
+                        Some(b) => (d, counts[sym]) < (depths[b], counts[b]),
+                    };
+                    if better {
+                        best_sym = Some(sym);
+                    }
+                }
+            }
+            let sym = best_sym?;
+            let old_contrib = 1usize << (max_d - depths[sym]);
+            depths[sym] += 1;
+            let new_contrib = 1usize << (max_d - depths[sym]);
+            sum -= old_contrib - new_contrib;
+        }
+
+        while sum < target {
+            let rem = target - sum;
+            let mut best_sym = None;
+            for (sym, &d) in depths.iter().enumerate() {
+                if d > 1 {
+                    let gain = 1usize << (max_d - d);
+                    if gain <= rem {
+                        let better = match best_sym {
+                            None => true,
+                            Some(b) => (counts[sym], d) > (counts[b], depths[b]),
+                        };
+                        if better {
+                            best_sym = Some(sym);
+                        }
+                    }
+                }
+            }
+            let sym = best_sym?;
+            depths[sym] -= 1;
+            sum += 1usize << (max_d - depths[sym]);
+        }
+    }
+
+    let mut weights = alloc::vec![0usize; counts.len()];
+    for (sym, &d) in depths.iter().enumerate() {
+        if d > 0 {
+            weights[sym] = max_d + 1 - d;
+        }
+    }
+    Some(weights)
+}
+
+#[cfg(test)]
 fn distribute_weights(amount: usize) -> Vec<usize> {
     assert!(amount >= 2);
     assert!(amount <= 256);
@@ -342,6 +477,7 @@ fn distribute_weights(amount: usize) -> Vec<usize> {
 /// Sometimes distribute_weights generates weights that require too many bits to encode
 /// This redistributes the weights to have less variance by raising the lower weights while still maintaining the
 /// required attributes of the weight distribution
+#[cfg(test)]
 fn redistribute_weights(weights: &mut [usize], max_num_bits: usize) {
     let weight_sum_log = weights
         .iter()

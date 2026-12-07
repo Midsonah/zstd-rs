@@ -12,6 +12,7 @@ use crate::{
 pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec<u8>) {
     let mut literals_vec = Vec::new();
     let mut sequences = Vec::new();
+    let mut rep = state.rep;
     state.matcher.start_matching(|seq| {
         match seq {
             Sequence::Literals { literals } => literals_vec.extend_from_slice(literals),
@@ -21,23 +22,52 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
                 match_len,
             } => {
                 literals_vec.extend_from_slice(literals);
+                let of = if literals.is_empty() {
+                    if offset == rep[1] {
+                        rep.swap(0, 1);
+                        1
+                    } else if offset == rep[2] {
+                        rep = [rep[2], rep[0], rep[1]];
+                        2
+                    } else if rep[0] > 1 && offset == rep[0] - 1 {
+                        rep = [offset, rep[0], rep[1]];
+                        3
+                    } else {
+                        rep = [offset, rep[0], rep[1]];
+                        offset + 3
+                    }
+                } else if offset == rep[0] {
+                    1
+                } else if offset == rep[1] {
+                    rep.swap(0, 1);
+                    2
+                } else if offset == rep[2] {
+                    rep = [rep[2], rep[0], rep[1]];
+                    3
+                } else {
+                    rep = [offset, rep[0], rep[1]];
+                    offset + 3
+                };
                 sequences.push(crate::blocks::sequence_section::Sequence {
                     ll: literals.len() as u32,
                     ml: match_len as u32,
-                    of: (offset + 3) as u32, // TODO make use of the offset history
+                    of: of as u32,
                 });
             }
         }
     });
+    state.rep = rep;
 
     // literals section
 
     let mut writer = BitWriter::from(output);
-    if literals_vec.len() > 1024 {
-        if let Some(table) =
-            compress_literals(&literals_vec, state.last_huff_table.as_ref(), &mut writer)
-        {
-            state.last_huff_table.replace(table);
+    if literals_vec.len() >= 64 {
+        match compress_literals(&literals_vec, state.last_huff_table.as_ref(), &mut writer) {
+            Some(Some(table)) => {
+                state.last_huff_table.replace(table);
+            }
+            Some(None) => {}
+            None => raw_literals(&literals_vec, &mut writer),
         }
     } else {
         raw_literals(&literals_vec, &mut writer);
@@ -85,14 +115,26 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
             of_mode.as_ref(),
         );
 
-        if let FseTableMode::Encoded(table) = ll_mode {
-            state.fse_tables.ll_previous = Some(table)
+        match ll_mode {
+            FseTableMode::Encoded(table) => state.fse_tables.ll_previous = Some(table),
+            FseTableMode::Predefined(_) => {
+                state.fse_tables.ll_previous = Some(state.fse_tables.ll_default.clone());
+            }
+            FseTableMode::RepeateLast(_) => {}
         }
-        if let FseTableMode::Encoded(table) = ml_mode {
-            state.fse_tables.ml_previous = Some(table)
+        match ml_mode {
+            FseTableMode::Encoded(table) => state.fse_tables.ml_previous = Some(table),
+            FseTableMode::Predefined(_) => {
+                state.fse_tables.ml_previous = Some(state.fse_tables.ml_default.clone());
+            }
+            FseTableMode::RepeateLast(_) => {}
         }
-        if let FseTableMode::Encoded(table) = of_mode {
-            state.fse_tables.of_previous = Some(table)
+        match of_mode {
+            FseTableMode::Encoded(table) => state.fse_tables.of_previous = Some(table),
+            FseTableMode::Predefined(_) => {
+                state.fse_tables.of_previous = Some(state.fse_tables.of_default.clone());
+            }
+            FseTableMode::RepeateLast(_) => {}
         }
     }
     writer.flush();
@@ -122,15 +164,41 @@ fn choose_table<'a>(
     data: impl Iterator<Item = u8>,
     max_log: u8,
 ) -> FseTableMode<'a> {
-    // TODO check if the new table is better than the predefined and previous table
-    let use_new_table = true;
-    let use_previous_table = false;
-    if use_previous_table {
+    let mut counts = [0usize; 256];
+    let mut max_sym = 0usize;
+    let mut total = 0usize;
+    for b in data {
+        counts[b as usize] += 1;
+        max_sym = max_sym.max(b as usize);
+        total += 1;
+    }
+
+    let new_table = build_table_from_data(
+        counts[..=max_sym]
+            .iter()
+            .enumerate()
+            .flat_map(|(s, &c)| core::iter::repeat_n(s as u8, c)),
+        max_log,
+        true,
+    );
+    let new_cost = new_table
+        .estimate_bits(&counts)
+        .unwrap_or(usize::MAX / 2)
+        .saturating_add(64);
+
+    let prev_cost = previous
+        .and_then(|t| t.estimate_bits(&counts))
+        .unwrap_or(usize::MAX);
+    let def_cost = default_table
+        .estimate_bits(&counts)
+        .unwrap_or(usize::MAX);
+
+    if total > 0 && prev_cost <= new_cost && prev_cost <= def_cost {
         FseTableMode::RepeateLast(previous.unwrap())
-    } else if use_new_table {
-        FseTableMode::Encoded(build_table_from_data(data, max_log, true))
-    } else {
+    } else if total > 0 && def_cost <= new_cost {
         FseTableMode::Predefined(default_table)
+    } else {
+        FseTableMode::Encoded(new_table)
     }
 }
 
@@ -315,22 +383,25 @@ fn compress_literals(
     literals: &[u8],
     last_table: Option<&huff0_encoder::HuffmanTable>,
     writer: &mut BitWriter<&mut Vec<u8>>,
-) -> Option<huff0_encoder::HuffmanTable> {
+) -> Option<Option<huff0_encoder::HuffmanTable>> {
     let reset_idx = writer.index();
 
-    let new_encoder_table = huff0_encoder::HuffmanTable::build_from_data(literals);
+    let mut counts = [0usize; 256];
+    for &b in literals {
+        counts[b as usize] += 1;
+    }
+    let new_encoder_table = huff0_encoder::HuffmanTable::try_build_from_data(literals)?;
 
-    let (encoder_table, new_table) = if let Some(_table) = last_table {
-        if let Some(diff) = _table.can_encode(&new_encoder_table) {
-            // TODO this is a very simple heuristic, maybe we should try to do better
-            if diff > 5 {
-                (&new_encoder_table, true)
-            } else {
-                (_table, false)
-            }
-        } else {
-            (&new_encoder_table, true)
-        }
+    let new_cost = new_encoder_table
+        .estimate_bits(&counts)
+        .unwrap_or(usize::MAX / 2)
+        .saturating_add(400);
+    let old_cost = last_table
+        .and_then(|t| t.estimate_bits(&counts))
+        .unwrap_or(usize::MAX);
+
+    let (encoder_table, new_table) = if old_cost <= new_cost {
+        (last_table.unwrap(), false)
     } else {
         (&new_encoder_table, true)
     };
@@ -342,8 +413,8 @@ fn compress_literals(
     }
 
     let (size_format, size_bits) = match literals.len() {
-        0..6 => (0b00u8, 10),
-        6..1024 => (0b01, 10),
+        0..256 => (0b00u8, 10),
+        256..1024 => (0b01, 10),
         1024..16384 => (0b10, 14),
         16384..262144 => (0b11, 18),
         _ => unimplemented!("too many literals"),
@@ -368,10 +439,10 @@ fn compress_literals(
     if total_len >= literals.len() {
         writer.reset_to(reset_idx);
         raw_literals(literals, writer);
-        None
+        Some(None)
     } else if new_table {
-        Some(new_encoder_table)
+        Some(Some(new_encoder_table))
     } else {
-        None
+        Some(None)
     }
 }

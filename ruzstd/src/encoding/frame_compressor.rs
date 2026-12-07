@@ -70,19 +70,25 @@ pub(crate) struct CompressState<M: Matcher> {
     pub(crate) matcher: M,
     pub(crate) last_huff_table: Option<crate::huff0::huff0_encoder::HuffmanTable>,
     pub(crate) fse_tables: FseTables,
+    pub(crate) rep: [usize; 3],
 }
 
 impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
     /// Create a new `FrameCompressor`
     pub fn new(compression_level: CompressionLevel) -> Self {
+        let max_slices = match compression_level {
+            CompressionLevel::Default => 16,
+            _ => 1,
+        };
         Self {
             uncompressed_data: None,
             compressed_data: None,
             compression_level,
             state: CompressState {
-                matcher: MatchGeneratorDriver::new(1024 * 128, 1),
+                matcher: MatchGeneratorDriver::new(1024 * 128, max_slices),
                 last_huff_table: None,
                 fse_tables: FseTables::new(),
+                rep: [1, 4, 8],
             },
             #[cfg(feature = "hash")]
             hasher: XxHash64::with_seed(0),
@@ -100,6 +106,7 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
                 matcher,
                 last_huff_table: None,
                 fse_tables: FseTables::new(),
+                rep: [1, 4, 8],
             },
             compression_level,
             #[cfg(feature = "hash")]
@@ -132,6 +139,7 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
         // Clearing buffers to allow re-using of the compressor
         self.state.matcher.reset(self.compression_level);
         self.state.last_huff_table = None;
+        self.state.rep = [1, 4, 8];
         #[cfg(feature = "hash")]
         {
             self.hasher = XxHash64::with_seed(0);
@@ -196,7 +204,7 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
                     header.serialize(output);
                     output.extend_from_slice(&uncompressed_data);
                 }
-                CompressionLevel::Fastest => {
+                CompressionLevel::Fastest | CompressionLevel::Default => {
                     compress_fastest(&mut self.state, last_block, uncompressed_data, output)
                 }
                 _ => {

@@ -40,6 +40,11 @@ pub fn compress_fastest<M: Matcher>(
     } else {
         // Compress as a standard compressed block
         let mut compressed = Vec::new();
+        let saved_rep = state.rep;
+        let saved_huff = state.last_huff_table.clone();
+        let saved_ll = state.fse_tables.ll_previous.clone();
+        let saved_ml = state.fse_tables.ml_previous.clone();
+        let saved_of = state.fse_tables.of_previous.clone();
         state.matcher.commit_space(uncompressed_data);
         compress_block(state, &mut compressed);
         let compressed_size = compressed.len();
@@ -47,6 +52,11 @@ pub fn compress_fastest<M: Matcher>(
         // Also preserve the format guard that compressed blocks must not
         // exceed the maximum block size.
         if compressed_size >= block_size as usize || compressed_size > MAX_BLOCK_SIZE as usize {
+            state.rep = saved_rep;
+            state.last_huff_table = saved_huff;
+            state.fse_tables.ll_previous = saved_ll;
+            state.fse_tables.ml_previous = saved_ml;
+            state.fse_tables.of_previous = saved_of;
             let header = BlockHeader {
                 last_block,
                 block_type: crate::blocks::block::BlockType::Raw,

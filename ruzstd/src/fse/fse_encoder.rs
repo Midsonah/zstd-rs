@@ -144,6 +144,23 @@ impl FSETable {
         self.table_size.ilog2() as u8
     }
 
+    pub(crate) fn estimate_bits(&self, counts: &[usize; 256]) -> Option<usize> {
+        let log = self.table_size.ilog2() as usize;
+        let mut total = 0usize;
+        for (sym, &c) in counts.iter().enumerate() {
+            if c == 0 {
+                continue;
+            }
+            let st_len = self.states[sym].states.len();
+            if st_len == 0 {
+                return None;
+            }
+            let bits = log.saturating_sub(st_len.ilog2() as usize);
+            total += c * bits;
+        }
+        Some(total)
+    }
+
     pub(crate) fn write_table<V: AsMut<Vec<u8>>>(&self, writer: &mut BitWriter<V>) {
         writer.write_bits(self.acc_log() - 5, 4);
         let mut probability_counter = 0usize;
@@ -201,6 +218,7 @@ impl SymbolStates {
         self.states[start_search_at..]
             .iter()
             .find(|state| state.contains(idx))
+            .or_else(|| self.states[..start_search_at].iter().find(|state| state.contains(idx)))
             .unwrap()
     }
 }
@@ -252,13 +270,8 @@ fn build_table_from_counts(counts: &[usize], max_log: u8, avoid_0_numbit: bool) 
         }
     }
 
-    // shift all probabilities down so that the lowest are 1
-    min_count -= 1;
     let mut max_prob = 0i32;
     for prob in probs.iter_mut() {
-        if *prob > 0 {
-            *prob -= min_count as i32;
-        }
         max_prob = max_prob.max(*prob);
     }
 
@@ -294,17 +307,25 @@ fn build_table_from_counts(counts: &[usize], max_log: u8, avoid_0_numbit: bool) 
             *min -= decrease as i32;
         }
     }
-    let max = probs.iter_mut().max().unwrap();
-    if avoid_0_numbit && *max > 1 << (acc_log - 1) {
-        let redistribute = *max - (1 << (acc_log - 1));
-        *max -= redistribute;
-        let max = *max;
-
-        // find first occurence of the second_max to avoid lifting the last zero
-        let second_max = *probs.iter_mut().filter(|x| **x != max).max().unwrap();
-        let second_max = probs.iter_mut().find(|x| **x == second_max).unwrap();
-        *second_max += redistribute;
-        assert!(*second_max <= max);
+    if avoid_0_numbit && probs.len() > 1 {
+        let cap = 1 << (acc_log - 1);
+        let max_val = *probs.iter().max().unwrap();
+        if max_val > cap {
+            let mut redistribute = max_val - cap;
+            if let Some(m) = probs.iter_mut().find(|x| **x == max_val) {
+                *m -= redistribute;
+            }
+            for p in probs.iter_mut() {
+                if redistribute == 0 {
+                    break;
+                }
+                if *p < cap {
+                    let add = redistribute.min(cap - *p);
+                    *p += add;
+                    redistribute -= add;
+                }
+            }
+        }
     }
 
     build_table_from_probabilities(probs, acc_log)
